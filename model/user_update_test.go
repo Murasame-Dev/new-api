@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -753,27 +754,30 @@ func TestUserExtraGroupsCrossDB(t *testing.T) {
 		{name: "postgres", dbType: common.DatabaseTypePostgreSQL, env: "TEST_POSTGRES_DSN"},
 	} {
 		t.Run(dialect.name, func(t *testing.T) {
-			var driver gorm.Dialector
+			var dsn string
 			switch dialect.name {
 			case "sqlite":
-				driver = sqlite.Open(":memory:")
+				dsn = "local"
+				previousPath := common.SQLitePath
+				common.SQLitePath = filepath.Join(t.TempDir(), "extra_groups.db")
+				t.Cleanup(func() { common.SQLitePath = previousPath })
 			case "mysql":
-				dsn := os.Getenv(dialect.env)
+				dsn = os.Getenv(dialect.env)
 				if dsn == "" {
 					t.Skip("TEST_MYSQL_DSN is not configured")
 				}
-				driver = mysql.Open(dsn)
 			case "postgres":
-				dsn := os.Getenv(dialect.env)
+				dsn = os.Getenv(dialect.env)
 				if dsn == "" {
 					t.Skip("TEST_POSTGRES_DSN is not configured")
 				}
-				driver = postgres.Open(dsn)
 			}
 
-			recorder := &migrationSQLRecorder{}
-			db, err := gorm.Open(driver, &gorm.Config{Logger: recorder})
+			t.Setenv("USER_EXTRA_GROUPS_TEST_DSN", dsn)
+			db, _, err := chooseDB("USER_EXTRA_GROUPS_TEST_DSN", false)
 			require.NoError(t, err)
+			recorder := &migrationSQLRecorder{}
+			db = db.Session(&gorm.Session{Logger: recorder})
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			sqlDB.SetMaxOpenConns(1)
