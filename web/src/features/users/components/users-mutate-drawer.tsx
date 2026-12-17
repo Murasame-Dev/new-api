@@ -17,9 +17,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Pencil } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -31,6 +31,7 @@ import {
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
+import { MultiSelect } from '@/components/multi-select'
 import { PasswordInput } from '@/components/password-input'
 import { PasswordStrength } from '@/components/password-strength'
 import { PermissionMatrix } from '@/components/permission-matrix'
@@ -89,11 +90,17 @@ import {
   getGroups,
   getPermissionCatalog,
 } from '../api'
-import { BINDING_FIELDS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import {
+  BINDING_FIELDS,
+  DEFAULT_GROUP,
+  ERROR_MESSAGES,
+  SUCCESS_MESSAGES,
+} from '../constants'
 import {
   userFormSchema,
   type UserFormValues,
   USER_FORM_DEFAULT_VALUES,
+  normalizeExtraGroups,
   transformFormDataToPayload,
   transformUserToFormDefaults,
 } from '../lib'
@@ -107,12 +114,15 @@ type UsersMutateDrawerProps = {
   currentRow?: User
 }
 
+const EMPTY_GROUPS: string[] = []
+
 export function UsersMutateDrawer({
   open,
   onOpenChange,
   currentRow,
 }: UsersMutateDrawerProps) {
   const { t } = useTranslation()
+  const queryClient = useQueryClient()
   const isUpdate = !!currentRow
   const { triggerRefresh, requestVerification } = useUsers()
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -121,6 +131,7 @@ export function UsersMutateDrawer({
   // Matrix as loaded from the server; an unchanged matrix is not resubmitted so
   // routine edits of an administrator do not require step-up verification.
   const loadedPermissions = useRef<AdminPermissionMatrix | undefined>(undefined)
+  const loadedExtraGroups = useRef<string[] | undefined>(undefined)
 
   // Fetch groups
   const { data: groupsData } = useQuery({
@@ -129,7 +140,7 @@ export function UsersMutateDrawer({
     staleTime: 5 * 60 * 1000,
   })
 
-  const groups = groupsData?.data || []
+  const groups = groupsData?.data || EMPTY_GROUPS
 
   // Permission catalog is owned by the backend; fetched once and reused.
   const { data: permissionCatalog = EMPTY_PERMISSION_CATALOG } = useQuery({
@@ -146,11 +157,16 @@ export function UsersMutateDrawer({
   // Load existing data when updating
   useEffect(() => {
     if (open && isUpdate && currentRow) {
+      loadedExtraGroups.current = undefined
       // For update, fetch fresh data
       getUser(currentRow.id)
         .then((result) => {
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
+            loadedExtraGroups.current = normalizeExtraGroups(
+              result.data.extra_groups,
+              result.data.group || DEFAULT_GROUP
+            )
             form.reset(transformUserToFormDefaults(result.data))
           } else {
             handleServerError(result, t('Failed to load'))
@@ -159,6 +175,7 @@ export function UsersMutateDrawer({
         .catch((error) => handleServerError(error, t('Failed to load')))
     } else if (open && !isUpdate) {
       // For create, reset to defaults
+      loadedExtraGroups.current = undefined
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
   }, [open, isUpdate, currentRow, form, t])
@@ -169,6 +186,15 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
+  const selectedGroup = form.watch('group') || DEFAULT_GROUP
+  const extraGroupOptions = useMemo(
+    () =>
+      [...groups]
+        .filter((group) => group !== selectedGroup)
+        .sort()
+        .map((group) => ({ value: group, label: group })),
+    [groups, selectedGroup]
+  )
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
@@ -202,6 +228,15 @@ export function UsersMutateDrawer({
           )
       ) {
         delete payload.admin_permissions
+      }
+      if (
+        isUpdate &&
+        payload.extra_groups !== undefined &&
+        (loadedExtraGroups.current === undefined ||
+          JSON.stringify(payload.extra_groups) ===
+            JSON.stringify(loadedExtraGroups.current))
+      ) {
+        delete payload.extra_groups
       }
       // Resetting a password, rewriting admin permissions, or creating an
       // administrator changes who can sign in or what they may do.
@@ -245,6 +280,15 @@ export function UsersMutateDrawer({
             ? t(SUCCESS_MESSAGES.USER_UPDATED)
             : t(SUCCESS_MESSAGES.USER_CREATED)
         )
+        if (isUpdate && currentRow?.id === currentUser?.id) {
+          void Promise.all([
+            queryClient.invalidateQueries({ queryKey: ['user-groups'] }),
+            queryClient.invalidateQueries({ queryKey: ['user-models'] }),
+            queryClient.invalidateQueries({ queryKey: ['token-auto-groups'] }),
+            queryClient.invalidateQueries({ queryKey: ['pricing'] }),
+            queryClient.invalidateQueries({ queryKey: ['playground-groups'] }),
+          ])
+        }
         onOpenChange(false)
         triggerRefresh()
       } else {
@@ -266,6 +310,10 @@ export function UsersMutateDrawer({
       const result = requireServerSuccess(await getUser(currentRow.id))
       if (result.success && result.data) {
         loadedPermissions.current = result.data.admin_permissions
+        loadedExtraGroups.current = normalizeExtraGroups(
+          result.data.extra_groups,
+          result.data.group || DEFAULT_GROUP
+        )
         form.reset(transformUserToFormDefaults(result.data))
       }
       triggerRefresh()
@@ -281,6 +329,7 @@ export function UsersMutateDrawer({
         onOpenChange={(v) => {
           onOpenChange(v)
           if (!v) {
+            loadedExtraGroups.current = undefined
             form.reset()
           }
         }}
@@ -441,12 +490,56 @@ export function UsersMutateDrawer({
                               value: group,
                               label: group,
                             }))}
-                            onValueChange={field.onChange}
+                            onValueChange={(value) => {
+                              const nextGroup = value ?? ''
+                              field.onChange(nextGroup)
+                              const currentExtra =
+                                form.getValues('extra_groups') ?? []
+                              if (
+                                nextGroup &&
+                                currentExtra.includes(nextGroup)
+                              ) {
+                                form.setValue(
+                                  'extra_groups',
+                                  currentExtra.filter((g) => g !== nextGroup),
+                                  { shouldDirty: true }
+                                )
+                              }
+                            }}
                             value={field.value}
                             className='w-full'
                             placeholder={t('Select a group')}
                           />
                         </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name='extra_groups'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Other usable groups')}</FormLabel>
+                        <FormControl>
+                          <MultiSelect
+                            options={extraGroupOptions}
+                            selected={field.value ?? []}
+                            onChange={(values) =>
+                              field.onChange(
+                                normalizeExtraGroups(values, selectedGroup)
+                              )
+                            }
+                            placeholder={t('Select additional groups')}
+                            ariaLabel={t('Other usable groups')}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'Additional groups this user can access and create API keys for, even if hidden from global selectable groups. Does not change the primary group or its billing ratios.'
+                          )}
+                        </FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}

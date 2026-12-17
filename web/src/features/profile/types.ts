@@ -49,6 +49,8 @@ export interface UserProfile {
   email?: string
   /** User group */
   group: string
+  /** Additional usable groups */
+  extra_groups?: string[]
   /** Current quota balance */
   quota: number
   /** Total used quota */

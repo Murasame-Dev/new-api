@@ -682,3 +682,185 @@ func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestUserExtraGroupsHelpersAndUpdateIsolation(t *testing.T) {
+	setupUserUpdateTestState(t)
+
+	assert.Nil(t, ParseUserExtraGroups(" , auto , "))
+	assert.Equal(t, []string{"beta", "claude"}, ParseUserExtraGroups(" beta , auto, claude, beta "))
+	assert.Equal(t, []string{"alpha", "claude"}, NormalizeUserExtraGroups([]string{" claude ", "default", "auto", "alpha", "claude"}, "default"))
+	assert.Equal(t, "alpha,claude", EncodeUserExtraGroups([]string{"claude", "default", "alpha"}, "default"))
+
+	user := User{
+		Username:    "extra-groups-user",
+		Password:    "password",
+		DisplayName: "Initial",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		ExtraGroups: "beta,claude",
+		AuthVersion: 1,
+		AffCode:     "extra-groups-aff",
+	}
+	require.NoError(t, DB.Create(&user).Error)
+
+	// Self-update paths using UpdateWithTx must never overwrite extra_groups.
+	selfUpdate := User{Id: user.Id, DisplayName: "Self Updated", ExtraGroups: "vip"}
+	require.NoError(t, selfUpdate.Update(false))
+	stored, err := GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "Self Updated", stored.DisplayName)
+	assert.Equal(t, "beta,claude", stored.ExtraGroups)
+
+	// GetSelfUserById must include extra_groups.
+	selfProfile, err := GetSelfUserById(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"beta", "claude"}, selfProfile.GetExtraGroups())
+
+	// EditWithTx with updateExtraGroups=false preserves extra_groups and auth_version.
+	editKeep := User{Id: user.Id, Username: user.Username, DisplayName: "Kept", Group: "default"}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return editKeep.EditWithTx(tx, false, false)
+	}))
+	assert.Equal(t, "beta,claude", editKeep.ExtraGroups)
+	assert.EqualValues(t, 1, editKeep.AuthVersion)
+
+	// Order-only changes canonicalize cleanly without bumping auth_version.
+	editReorder := User{Id: user.Id, Username: user.Username, DisplayName: "Kept", Group: "default", ExtraGroups: "claude, beta"}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return editReorder.EditWithTx(tx, false, true)
+	}))
+	assert.Equal(t, "beta,claude", editReorder.ExtraGroups)
+	assert.EqualValues(t, 1, editReorder.AuthVersion)
+
+	// Moving primary group into one of the extra groups strips the duplicate and bumps auth_version.
+	editPromotePrimary := User{Id: user.Id, Username: user.Username, DisplayName: "Kept", Group: "claude"}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return editPromotePrimary.EditWithTx(tx, false, false)
+	}))
+	assert.Equal(t, "beta", editPromotePrimary.ExtraGroups)
+	assert.EqualValues(t, 2, editPromotePrimary.AuthVersion)
+}
+
+func TestUserExtraGroupsCrossDB(t *testing.T) {
+	for _, dialect := range []struct {
+		name   string
+		dbType common.DatabaseType
+		env    string
+	}{
+		{name: "sqlite", dbType: common.DatabaseTypeSQLite},
+		{name: "mysql", dbType: common.DatabaseTypeMySQL, env: "TEST_MYSQL_DSN"},
+		{name: "postgres", dbType: common.DatabaseTypePostgreSQL, env: "TEST_POSTGRES_DSN"},
+	} {
+		t.Run(dialect.name, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect.name {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+
+			recorder := &migrationSQLRecorder{}
+			db, err := gorm.Open(driver, &gorm.Config{Logger: recorder})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			previousDB := DB
+			previousType := common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(dialect.dbType)
+			initCol()
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				initCol()
+				assert.NoError(t, sqlDB.Close())
+			})
+
+			// 1. Legacy users table missing extra_groups -> AutoMigrate twice (idempotent).
+			require.NoError(t, db.Exec("DROP TABLE IF EXISTS users").Error)
+			type legacyUser struct {
+				Id          int    `gorm:"primaryKey"`
+				Username    string `gorm:"unique;index"`
+				Password    string `gorm:"not null"`
+				DisplayName string `gorm:"index"`
+				Role        int    `gorm:"type:int;default:1"`
+				Status      int    `gorm:"type:int;default:1"`
+				Email       string `gorm:"index"`
+				Group       string `gorm:"type:varchar(64);default:'default'"`
+				AffCode     string `gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
+				AuthVersion int64  `gorm:"type:bigint;not null;default:1;column:auth_version"`
+			}
+			require.NoError(t, db.Table("users").AutoMigrate(&legacyUser{}))
+			require.NoError(t, db.Table("users").Create(&legacyUser{
+				Id: 1, Username: "legacy-user", Password: "pw", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+				Group: "default", AffCode: "legacy-aff", AuthVersion: 1,
+			}).Error)
+			require.False(t, db.Migrator().HasColumn(&User{}, "extra_groups"))
+
+			require.NoError(t, db.AutoMigrate(&User{}))
+			require.True(t, db.Migrator().HasColumn(&User{}, "extra_groups"))
+			recorder.reset()
+			require.NoError(t, db.AutoMigrate(&User{}))
+			assert.Empty(t, recorder.schemaMutations(), "second AutoMigrate after upgrade should be idempotent")
+
+			upgraded, err := GetUserById(1, false)
+			require.NoError(t, err)
+			assert.Empty(t, upgraded.GetExtraGroups())
+			editLegacy := User{Id: upgraded.Id, Username: upgraded.Username, DisplayName: "Upgraded", Group: "default"}
+			require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+				return editLegacy.EditWithTx(tx, false, false)
+			}))
+			assert.EqualValues(t, 1, editLegacy.AuthVersion)
+
+			// 2. Fresh AutoMigrate twice (idempotent) + SearchUsers matching primary & extra_groups.
+			require.NoError(t, db.Exec("DROP TABLE IF EXISTS users").Error)
+			require.NoError(t, db.AutoMigrate(&User{}))
+			require.True(t, db.Migrator().HasColumn(&User{}, "extra_groups"))
+			recorder.reset()
+			require.NoError(t, db.AutoMigrate(&User{}))
+			assert.Empty(t, recorder.schemaMutations(), "second AutoMigrate on fresh DB should be idempotent")
+
+			users := []User{
+				{Username: "u1", Password: "pw", Status: common.UserStatusEnabled, Group: "default", ExtraGroups: "beta,claude", AffCode: "a1", AuthVersion: 1},
+				{Username: "u2", Password: "pw", Status: common.UserStatusEnabled, Group: "claude", ExtraGroups: "", AffCode: "a2", AuthVersion: 1},
+				{Username: "u3", Password: "pw", Status: common.UserStatusEnabled, Group: "default", ExtraGroups: "team_a,team%b", AffCode: "a3", AuthVersion: 1},
+			}
+			for i := range users {
+				require.NoError(t, db.Create(&users[i]).Error)
+			}
+
+			gotClaude, totalClaude, err := SearchUsers("", "claude", nil, nil, 0, 10)
+			require.NoError(t, err)
+			assert.EqualValues(t, 2, totalClaude)
+			assert.Len(t, gotClaude, 2)
+
+			gotPrefix, totalPrefix, err := SearchUsers("", "cla", nil, nil, 0, 10)
+			require.NoError(t, err)
+			assert.Zero(t, totalPrefix)
+			assert.Empty(t, gotPrefix)
+
+			gotWildcard, totalWildcard, err := SearchUsers("", "team%b", nil, nil, 0, 10)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, totalWildcard)
+			assert.Equal(t, "u3", gotWildcard[0].Username)
+
+			gotNoUnderscoreWildcard, totalNoUnderscoreWildcard, err := SearchUsers("", "teamXa", nil, nil, 0, 10)
+			require.NoError(t, err)
+			assert.Zero(t, totalNoUnderscoreWildcard)
+			assert.Empty(t, gotNoUnderscoreWildcard)
+		})
+	}
+}

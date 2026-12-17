@@ -3,6 +3,8 @@ package controller
 import (
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -26,11 +28,18 @@ func GetGroups(c *gin.Context) {
 func GetUserGroups(c *gin.Context) {
 	usableGroups := make(map[string]map[string]any)
 	userGroup := ""
+	var extraGroups []string
 	// /api/user/groups is public, so anonymous requests have no user id and use the public groups
 	if userId := c.GetInt("id"); userId > 0 {
-		userGroup, _ = model.GetUserGroup(userId, false)
+		if _, hasGroup := common.GetContextKey(c, constant.ContextKeyUserGroup); hasGroup {
+			userGroup = common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+			extraGroups = service.GetContextUserExtraGroups(c)
+		} else if userCache, err := model.GetUserCache(userId); err == nil {
+			userGroup = userCache.Group
+			extraGroups = userCache.GetExtraGroups()
+		}
 	}
-	userUsableGroups := service.GetUserUsableGroups(userGroup)
+	userUsableGroups := service.GetUserUsableGroups(userGroup, extraGroups...)
 	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use
 		if desc, ok := userUsableGroups[groupName]; ok {

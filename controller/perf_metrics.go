@@ -16,7 +16,7 @@ import (
 
 func usablePerfMetricGroups(c *gin.Context) []string {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	usableGroups := service.GetUserUsableGroups(userGroup)
+	usableGroups := service.GetUserUsableGroups(userGroup, service.GetContextUserExtraGroups(c)...)
 	// A non-nil empty list restricts the metrics query to zero groups.
 	groups := make([]string, 0, len(usableGroups))
 	for group := range usableGroups {

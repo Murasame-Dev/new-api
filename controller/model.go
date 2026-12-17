@@ -204,10 +204,15 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	tokenGroup := common.GetContextKeyString(c, constant.ContextKeyTokenGroup)
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	if userGroup == "" && (tokenGroup == "" || tokenGroup == "auto") {
-		var err error
-		userGroup, err = model.GetUserGroup(c.GetInt("id"), false)
+		userCache, err := model.GetUserCache(c.GetInt("id"))
 		if err != nil {
 			return modelListGroups{}, err
+		}
+		userGroup = userCache.Group
+		if tokenGroup == "auto" {
+			if _, ok := common.GetContextKey(c, constant.ContextKeyUserExtraGroups); !ok {
+				common.SetContextKey(c, constant.ContextKeyUserExtraGroups, userCache.GetExtraGroups())
+			}
 		}
 	}
 

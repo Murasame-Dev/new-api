@@ -152,11 +152,15 @@ func NormalizeChannelGroupFilter(group string) string {
 	return group
 }
 
-func channelGroupFilterCondition() string {
+func commaGroupContainsCondition(column string) string {
 	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
-		return `CONCAT(',', ` + commonGroupCol + `, ',') LIKE ? ESCAPE '!'`
+		return `CONCAT(',', ` + column + `, ',') LIKE ? ESCAPE '!'`
 	}
-	return `(',' || ` + commonGroupCol + ` || ',') LIKE ? ESCAPE '!'`
+	return `(',' || ` + column + ` || ',') LIKE ? ESCAPE '!'`
+}
+
+func channelGroupFilterCondition() string {
+	return commaGroupContainsCondition(commonGroupCol)
 }
 
 func channelGroupFilterPattern(group string) string {

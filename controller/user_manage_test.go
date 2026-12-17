@@ -14,12 +14,15 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
@@ -723,4 +726,174 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			assert.Equal(t, tc.want, user.GetSetting())
 		})
 	}
+}
+
+func TestUpdateUserExtraGroupsAndVisibility(t *testing.T) {
+	initModelListColumnNames(t)
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}, &model.SystemTask{}))
+	require.NoError(t, authz.Init(db))
+
+	originalUsable := setting.UserUsableGroups2JSONString()
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	originalAuto := setting.AutoGroups2JsonString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsable))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAuto))
+		model.InvalidatePricingCache()
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"private-claude":2}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["private-claude","default"]`))
+
+	target := model.User{
+		Username:    "extra-group-target",
+		DisplayName: "Target",
+		Password:    "placeholder-hash",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AuthVersion: 1,
+		AffCode:     "extra-target-aff",
+	}
+	require.NoError(t, db.Create(&target).Error)
+	now := time.Now().Unix()
+	require.NoError(t, model.CreateUserSession(&model.UserSession{
+		SID: "target-session-1", UserID: target.Id, Version: 1, UserAuthVersion: 1,
+		Status: model.UserSessionStatusActive, RefreshHash: "hash-1", LoginMethod: "password",
+		LastActiveAt: now, ExpiresAt: now + 3600,
+	}))
+
+	performUpdate := func(body string) (int, map[string]any) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", 9001)
+		c.Set("role", common.RoleRootUser)
+		c.Set("username", "root-admin")
+		UpdateUser(c)
+		var resp map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp))
+		return recorder.Code, resp
+	}
+
+	// Reject invalid and unknown newly-added group names.
+	for _, invalid := range []string{
+		fmt.Sprintf(`{"id":%d,"username":"extra-group-target","group":"default","extra_groups":["bad,group"]}`, target.Id),
+		fmt.Sprintf(`{"id":%d,"username":"extra-group-target","group":"default","extra_groups":["auto"]}`, target.Id),
+		fmt.Sprintf(`{"id":%d,"username":"extra-group-target","group":"default","extra_groups":[""]}`, target.Id),
+		fmt.Sprintf(`{"id":%d,"username":"extra-group-target","group":"default","extra_groups":[%q]}`, target.Id, strings.Repeat("a", 65)),
+		fmt.Sprintf(`{"id":%d,"username":"extra-group-target","group":"default","extra_groups":["missing"]}`, target.Id),
+	} {
+		_, resp := performUpdate(invalid)
+		assert.False(t, resp["success"].(bool), invalid)
+	}
+
+	// Grant private-claude (duplicates & primary group stripped), bumps auth_version and revokes session.
+	_, resp := performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"Target","group":"default","extra_groups":["private-claude","default","private-claude"]}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+	stored, err := model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"private-claude"}, stored.GetExtraGroups())
+	assert.EqualValues(t, 2, stored.AuthVersion)
+	var session model.UserSession
+	require.NoError(t, db.Where("sid = ?", "target-session-1").First(&session).Error)
+	assert.Equal(t, model.UserSessionStatusRevoked, session.Status)
+
+	// Omitting extra_groups keeps existing grants and does not bump auth_version.
+	_, resp = performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"Target Renamed","group":"default"}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+	stored, err = model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"private-claude"}, stored.GetExtraGroups())
+	assert.EqualValues(t, 2, stored.AuthVersion)
+
+	// Self-update cannot inject extra_groups.
+	selfRec := httptest.NewRecorder()
+	selfCtx, _ := gin.CreateTestContext(selfRec)
+	selfCtx.Request = httptest.NewRequest(http.MethodPut, "/api/user/self", strings.NewReader(`{"username":"extra-group-target","display_name":"SelfEdit","extra_groups":["vip"]}`))
+	selfCtx.Request.Header.Set("Content-Type", "application/json")
+	selfCtx.Set("id", target.Id)
+	UpdateSelf(selfCtx)
+	stored, err = model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"private-claude"}, stored.GetExtraGroups())
+
+	// GetUser / SearchUsers / buildSelfUserData expose extra_groups as an array.
+	getRec := adminUserRequest(http.MethodGet, "/api/user/"+strconv.Itoa(target.Id), "", "", service.AuthIdentity{UserID: 9001}, common.RoleRootUser, gin.Params{{Key: "id", Value: strconv.Itoa(target.Id)}}, GetUser)
+	assert.Contains(t, getRec.Body.String(), `"extra_groups":["private-claude"]`)
+
+	searchRec := httptest.NewRecorder()
+	searchCtx, _ := gin.CreateTestContext(searchRec)
+	searchCtx.Request = httptest.NewRequest(http.MethodGet, "/api/user/search?group=private-claude", nil)
+	SearchUsers(searchCtx)
+	assert.Contains(t, searchRec.Body.String(), `"username":"extra-group-target"`)
+
+	selfData := buildSelfUserData(stored)
+	assert.Equal(t, []string{"private-claude"}, selfData["extra_groups"])
+
+	// Visibility: GetUserGroups, GetUserModels, GetPricing expose private-claude only to authorized user.
+	ch := &model.Channel{Name: "priv-ch", Type: constant.ChannelTypeOpenAI, Group: "private-claude", Models: "claude-private-1", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(ch).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: "private-claude", Model: "claude-private-1", ChannelId: ch.Id, Enabled: true}).Error)
+	model.InvalidatePricingCache()
+
+	anonGroupsRec := httptest.NewRecorder()
+	anonGroupsCtx, _ := gin.CreateTestContext(anonGroupsRec)
+	anonGroupsCtx.Request = httptest.NewRequest(http.MethodGet, "/api/user/groups", nil)
+	GetUserGroups(anonGroupsCtx)
+	assert.NotContains(t, anonGroupsRec.Body.String(), "private-claude")
+
+	authGroupsRec := httptest.NewRecorder()
+	authGroupsCtx, _ := gin.CreateTestContext(authGroupsRec)
+	authGroupsCtx.Request = httptest.NewRequest(http.MethodGet, "/api/user/self/groups", nil)
+	authGroupsCtx.Set("id", target.Id)
+	GetUserGroups(authGroupsCtx)
+	assert.Contains(t, authGroupsRec.Body.String(), "private-claude")
+
+	modelsRec := httptest.NewRecorder()
+	modelsCtx, _ := gin.CreateTestContext(modelsRec)
+	modelsCtx.Request = httptest.NewRequest(http.MethodGet, "/api/user/models?group=private-claude", nil)
+	modelsCtx.Set("id", target.Id)
+	GetUserModels(modelsCtx)
+	assert.Contains(t, modelsRec.Body.String(), "claude-private-1")
+
+	anonPricingRec := httptest.NewRecorder()
+	anonPricingCtx, _ := gin.CreateTestContext(anonPricingRec)
+	anonPricingCtx.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	GetPricing(anonPricingCtx)
+	assert.NotContains(t, anonPricingRec.Body.String(), "claude-private-1")
+
+	userPricingRec := httptest.NewRecorder()
+	userPricingCtx, _ := gin.CreateTestContext(userPricingRec)
+	userPricingCtx.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	common.SetContextKey(userPricingCtx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(userPricingCtx, constant.ContextKeyUserExtraGroups, []string{"private-claude"})
+	GetPricing(userPricingCtx)
+	assert.Contains(t, userPricingRec.Body.String(), "claude-private-1")
+
+	// Deprecated pre-existing group stays editable (keep or clear).
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1}`))
+	_, resp = performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"KeepDeprecated","group":"default","extra_groups":["private-claude"]}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+
+	// Clearing with [] stores empty and emits [] in JSON.
+	_, resp = performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"Cleared","group":"default","extra_groups":[]}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+	stored, err = model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Empty(t, stored.GetExtraGroups())
+	assert.Equal(t, []string{}, buildSelfUserData(stored)["extra_groups"])
+
+	// Re-grant vip and clear with null -> empty [].
+	_, resp = performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"Regrant","group":"default","extra_groups":["vip"]}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+	_, resp = performUpdate(fmt.Sprintf(`{"id":%d,"username":"extra-group-target","display_name":"NullCleared","group":"default","extra_groups":null}`, target.Id))
+	require.True(t, resp["success"].(bool), resp)
+	stored, err = model.GetUserById(target.Id, false)
+	require.NoError(t, err)
+	assert.Empty(t, stored.GetExtraGroups())
+	assert.Equal(t, []string{}, buildSelfUserData(stored)["extra_groups"])
 }

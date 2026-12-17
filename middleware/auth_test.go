@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -664,4 +667,94 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTokenAuthAndPlaygroundDistributeWithExtraGroups(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.Channel{}, &model.Ability{}))
+
+	originalUsable := setting.UserUsableGroups2JSONString()
+	originalRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalUsable))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"private-claude":1}`))
+
+	user := &model.User{
+		Username:    "token-extra-user",
+		Password:    "password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		ExtraGroups: "private-claude",
+		AuthVersion: 1,
+		AffCode:     "token-extra-aff",
+	}
+	require.NoError(t, model.DB.Create(user).Error)
+	token := &model.Token{
+		UserId:         user.Id,
+		Key:            "tokenextrakey1234567890",
+		Status:         common.TokenStatusEnabled,
+		Name:           "private-token",
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+		Group:          "private-claude",
+	}
+	require.NoError(t, model.DB.Create(token).Error)
+
+	router := gin.New()
+	router.GET("/v1/models", TokenAuth(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{
+			"user_group":   common.GetContextKeyString(c, constant.ContextKeyUserGroup),
+			"using_group":  common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+			"extra_groups": service.GetContextUserExtraGroups(c),
+		})
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer sk-"+token.Key)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"user_group":"default"`)
+	assert.Contains(t, rec.Body.String(), `"using_group":"private-claude"`)
+
+	// Revoke extra_groups -> TokenAuth must reject immediately.
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", user.Id).Update("extra_groups", "").Error)
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req2.Header.Set("Authorization", "Bearer sk-"+token.Key)
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req2)
+	assert.Equal(t, http.StatusForbidden, rec2.Code, rec2.Body.String())
+
+	// Playground Distribute checks ContextKeyUserExtraGroups.
+	t.Run("playground distribute", func(t *testing.T) {
+		setupChannelRoutingTestDB(t, "sqlite")
+		common.MemoryCacheEnabled = false
+		pgCh := &model.Channel{Name: "pg-priv-ch", Type: constant.ChannelTypeOpenAI, Group: "private-claude", Models: "m1", Status: common.ChannelStatusEnabled}
+		require.NoError(t, model.DB.Create(pgCh).Error)
+		require.NoError(t, model.DB.Create(&model.Ability{Group: "private-claude", Model: "m1", ChannelId: pgCh.Id, Enabled: true}).Error)
+
+		pgRouter := func(extra []string) *httptest.ResponseRecorder {
+			r := gin.New()
+			r.POST("/pg/chat/completions", func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				if extra != nil {
+					common.SetContextKey(c, constant.ContextKeyUserExtraGroups, extra)
+				}
+			}, Distribute(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+			pgReq := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"m1","group":"private-claude"}`))
+			pgReq.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, pgReq)
+			return w
+		}
+
+		assert.Equal(t, http.StatusNoContent, pgRouter([]string{"private-claude"}).Code)
+		assert.Equal(t, http.StatusForbidden, pgRouter(nil).Code)
+	})
 }

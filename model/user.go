@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -98,6 +99,7 @@ type User struct {
 	UsedQuota            int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
 	RequestCount         int                        `json:"request_count" gorm:"type:int;default:0;"`               // request number
 	Group                string                     `json:"group" gorm:"type:varchar(64);default:'default'"`
+	ExtraGroups          string                     `json:"-" gorm:"type:text;column:extra_groups"`
 	AffCode              string                     `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
 	AffCount             int                        `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
 	AffQuota             int                        `json:"aff_quota" gorm:"type:int;default:0;column:aff_quota"`           // 邀请剩余额度
@@ -118,6 +120,7 @@ func (user *User) ToBaseUser() *UserBase {
 	cache := &UserBase{
 		Id:          user.Id,
 		Group:       user.Group,
+		ExtraGroups: user.ExtraGroups,
 		Quota:       user.Quota,
 		Status:      user.Status,
 		Role:        user.Role,
@@ -128,6 +131,71 @@ func (user *User) ToBaseUser() *UserBase {
 		CacheSchema: userCacheSchemaVersion,
 	}
 	return cache
+}
+
+// ParseUserExtraGroups parses comma-separated extra group names into a
+// deduplicated slice, ignoring empty values and the virtual "auto" group.
+func ParseUserExtraGroups(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var groups []string
+	for part := range strings.SplitSeq(raw, ",") {
+		group := strings.TrimSpace(part)
+		if group == "" || group == "auto" {
+			continue
+		}
+		if _, ok := seen[group]; ok {
+			continue
+		}
+		seen[group] = struct{}{}
+		groups = append(groups, group)
+	}
+	return groups
+}
+
+// NormalizeUserExtraGroups trims, deduplicates, sorts, and excludes empty,
+// "auto", and primaryGroup entries from extra group lists.
+func NormalizeUserExtraGroups(groups []string, primaryGroup string) []string {
+	primary := strings.TrimSpace(primaryGroup)
+	seen := make(map[string]struct{}, len(groups))
+	normalized := make([]string, 0, len(groups))
+	for _, raw := range groups {
+		group := strings.TrimSpace(raw)
+		if group == "" || group == "auto" || group == primary {
+			continue
+		}
+		if _, ok := seen[group]; ok {
+			continue
+		}
+		seen[group] = struct{}{}
+		normalized = append(normalized, group)
+	}
+	slices.Sort(normalized)
+	return normalized
+}
+
+// EncodeUserExtraGroups serializes normalized extra groups for storage.
+func EncodeUserExtraGroups(groups []string, primaryGroup string) string {
+	normalized := NormalizeUserExtraGroups(groups, primaryGroup)
+	if len(normalized) == 0 {
+		return ""
+	}
+	return strings.Join(normalized, ",")
+}
+
+// NormalizeUserExtraGroupsString normalizes a stored comma-separated extra
+// groups string against the given primary group.
+func NormalizeUserExtraGroupsString(raw string, primaryGroup string) string {
+	return EncodeUserExtraGroups(ParseUserExtraGroups(raw), primaryGroup)
+}
+
+func (user *User) GetExtraGroups() []string {
+	if user == nil {
+		return nil
+	}
+	return ParseUserExtraGroups(user.ExtraGroups)
 }
 
 // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。
@@ -468,7 +536,11 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 
 	query = query.Where("("+likeCondition+")", likeArgs...)
 	if group != "" {
-		query = query.Where(commonGroupCol+" = ?", group)
+		query = query.Where(
+			"("+commonGroupCol+" = ? OR (extra_groups IS NOT NULL AND extra_groups <> '' AND "+commaGroupContainsCondition("extra_groups")+"))",
+			group,
+			channelGroupFilterPattern(group),
+		)
 	}
 	if role != nil {
 		query = query.Where("role = ?", *role)
@@ -531,7 +603,7 @@ func GetSelfUserById(id int) (*User, error) {
 	err := DB.Model(&User{}).Select([]string{
 		"id", "username", "display_name", "role", "status", "email",
 		"github_id", "discord_id", "oidc_id", "wechat_id", "telegram_id",
-		"group", "quota", "used_quota", "request_count", "aff_code", "aff_count",
+		"group", "extra_groups", "quota", "used_quota", "request_count", "aff_code", "aff_count",
 		"aff_quota", "aff_history", "inviter_id", "linux_do_id", "setting",
 		"stripe_customer", "auth_version",
 		"CASE WHEN password <> '' THEN 1 ELSE 0 END AS has_password",
@@ -838,6 +910,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	if err = tx.Model(&current).Omit(
 		"access_token",
+		"extra_groups",
 		"quota",
 		"used_quota",
 		"request_count",
@@ -857,7 +930,7 @@ func (user *User) Edit(updatePassword bool) error {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return user.EditWithTx(tx, updatePassword)
+		return user.EditWithTx(tx, updatePassword, false)
 	}); err != nil {
 		return err
 	}
@@ -871,7 +944,7 @@ func (user *User) Edit(updatePassword bool) error {
 	return nil
 }
 
-func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
+func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool, updateExtraGroups bool) error {
 	var err error
 	if updatePassword {
 		user.Password, err = common.HashAccountPassword(user.Password)
@@ -895,7 +968,14 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	if err = tx.First(&current, user.Id).Error; err != nil {
 		return err
 	}
-	authChanged := (updatePassword && current.Password != newUser.Password) || current.Group != newUser.Group
+	nextExtraGroups := NormalizeUserExtraGroupsString(current.ExtraGroups, newUser.Group)
+	if updateExtraGroups {
+		nextExtraGroups = NormalizeUserExtraGroupsString(newUser.ExtraGroups, newUser.Group)
+	}
+	updates["extra_groups"] = nextExtraGroups
+	authChanged := (updatePassword && current.Password != newUser.Password) ||
+		current.Group != newUser.Group ||
+		current.ExtraGroups != nextExtraGroups
 	if authChanged {
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {

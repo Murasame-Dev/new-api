@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { Activity, BarChart3, WalletCards } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Card, CardContent } from '@/components/ui/card'
@@ -84,6 +85,12 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const avatarFallback = getUserAvatarFallback(avatarName)
   const avatarFallbackStyle = getUserAvatarStyle(avatarName)
   const roleLabel = getRoleLabel(profile.role)
+  const extraGroups = (profile.extra_groups ?? [])
+    .map((group) => group.trim())
+    .filter(
+      (group, index, list) =>
+        group !== '' && group !== profile.group && list.indexOf(group) === index
+    )
   const stats: {
     label: string
     value: string
@@ -159,6 +166,21 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                 </>
               )}
             </div>
+            {extraGroups.length > 0 && (
+              <div className='flex flex-wrap items-center gap-1.5 pt-0.5'>
+                <span className='text-muted-foreground text-xs'>
+                  {t('Other groups')}:
+                </span>
+                {extraGroups.map((group) => (
+                  <GroupBadge
+                    key={group}
+                    group={group}
+                    size='sm'
+                    className='font-normal'
+                  />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </CardContent>

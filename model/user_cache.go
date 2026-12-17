@@ -11,11 +11,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const userCacheSchemaVersion = 2
+const userCacheSchemaVersion = 3
 
 type UserBase struct {
 	Id             int    `json:"id"`
 	Group          string `json:"group"`
+	ExtraGroups    string `json:"extra_groups"`
 	Email          string `json:"email"`
 	Quota          int    `json:"quota"`
 	Status         int    `json:"status"`
@@ -40,11 +41,19 @@ func (user UserBase) cacheMAC() (string, error) {
 
 func (user *UserBase) WriteContext(c *gin.Context) {
 	common.SetContextKey(c, constant.ContextKeyUserGroup, user.Group)
+	common.SetContextKey(c, constant.ContextKeyUserExtraGroups, user.GetExtraGroups())
 	common.SetContextKey(c, constant.ContextKeyUserQuota, user.Quota)
 	common.SetContextKey(c, constant.ContextKeyUserStatus, user.Status)
 	common.SetContextKey(c, constant.ContextKeyUserEmail, user.Email)
 	common.SetContextKey(c, constant.ContextKeyUserName, user.Username)
 	common.SetContextKey(c, constant.ContextKeyUserSetting, user.GetSetting())
+}
+
+func (user *UserBase) GetExtraGroups() []string {
+	if user == nil {
+		return nil
+	}
+	return ParseUserExtraGroups(user.ExtraGroups)
 }
 
 func (user *UserBase) GetSetting() dto.UserSetting {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/QuantumNous/new-api/constant"
 
@@ -355,6 +357,50 @@ func Register(c *gin.Context) {
 	return
 }
 
+type optionalStringSlice struct {
+	Set    bool
+	Values []string
+}
+
+func (input *optionalStringSlice) UnmarshalJSON(data []byte) error {
+	input.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		input.Values = nil
+		return nil
+	}
+	return common.Unmarshal(data, &input.Values)
+}
+
+type userResponse struct {
+	*model.User
+	ExtraGroups []string `json:"extra_groups"`
+}
+
+func nonNilExtraGroups(groups []string) []string {
+	if len(groups) == 0 {
+		return []string{}
+	}
+	return groups
+}
+
+func buildUserResponse(user *model.User) *userResponse {
+	if user == nil {
+		return nil
+	}
+	return &userResponse{
+		User:        user,
+		ExtraGroups: nonNilExtraGroups(user.GetExtraGroups()),
+	}
+}
+
+func buildUserResponses(users []*model.User) []*userResponse {
+	responses := make([]*userResponse, 0, len(users))
+	for _, user := range users {
+		responses = append(responses, buildUserResponse(user))
+	}
+	return responses
+}
+
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
@@ -365,7 +411,7 @@ func GetAllUsers(c *gin.Context) {
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(buildUserResponses(users))
 
 	common.ApiSuccess(c, pageInfo)
 	return
@@ -395,7 +441,7 @@ func SearchUsers(c *gin.Context) {
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(buildUserResponses(users))
 	common.ApiSuccess(c, pageInfo)
 	return
 }
@@ -424,7 +470,7 @@ func GetUser(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    buildUserResponse(user),
 	})
 	return
 }
@@ -529,6 +575,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"wechat_id":         user.WeChatId,
 		"telegram_id":       user.TelegramId,
 		"group":             user.Group,
+		"extra_groups":      nonNilExtraGroups(user.GetExtraGroups()),
 		"quota":             user.Quota,
 		"used_quota":        user.UsedQuota,
 		"request_count":     user.RequestCount,
@@ -645,7 +692,8 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group)
+	extraGroups := user.GetExtraGroups()
+	groups := service.GetUserUsableGroups(user.Group, extraGroups...)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -655,7 +703,7 @@ func GetUserModels(c *gin.Context) {
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroup(user.Group, extraGroups...)
 		}
 	default:
 		if _, ok := groups[group]; ok {
@@ -670,8 +718,12 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
+	var req struct {
+		model.User
+		ExtraGroups optionalStringSlice `json:"extra_groups"`
+	}
+	err := common.DecodeJson(c.Request.Body, &req)
+	updatedUser := req.User
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -705,6 +757,28 @@ func UpdateUser(c *gin.Context) {
 		"username": originUser.Username,
 		"id":       updatedUser.Id,
 	}
+	if req.ExtraGroups.Set {
+		originExtraGroups := originUser.GetExtraGroups()
+		primaryGroup := strings.TrimSpace(updatedUser.Group)
+		for _, raw := range req.ExtraGroups.Values {
+			group := strings.TrimSpace(raw)
+			if group == "" || len(group) > 64 || strings.Contains(group, ",") || group == "auto" {
+				common.ApiErrorT(c, "Invalid group name: {{group}}", map[string]any{"group": raw})
+				return
+			}
+			if group == primaryGroup {
+				continue
+			}
+			if !ratio_setting.ContainsGroupRatio(group) && !slices.Contains(originExtraGroups, group) {
+				common.ApiErrorT(c, "Group {{group}} does not exist", map[string]any{"group": group})
+				return
+			}
+		}
+		updatedUser.ExtraGroups = model.EncodeUserExtraGroups(req.ExtraGroups.Values, updatedUser.Group)
+		if updatedUser.ExtraGroups != model.NormalizeUserExtraGroupsString(originUser.ExtraGroups, updatedUser.Group) {
+			auditParams["extra_groups_updated"] = true
+		}
+	}
 	// Resetting a password or rewriting the admin permission matrix changes what
 	// the managed account can do or who can sign in to it.
 	if updatePassword || updatedUser.AdminPermissions != nil {
@@ -718,7 +792,7 @@ func UpdateUser(c *gin.Context) {
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
+		if err := updatedUser.EditWithTx(tx, updatePassword, req.ExtraGroups.Set); err != nil {
 			return err
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)

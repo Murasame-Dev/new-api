@@ -2,13 +2,16 @@ package model
 
 import (
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -243,4 +246,55 @@ func TestUserAuthVersionFenceAndCommittedFloorAreMonotonic(t *testing.T) {
 	committed, err = common.RDB.Get(t.Context(), getUserAuthVersionKey(userID)).Result()
 	require.NoError(t, err)
 	assert.Equal(t, "5", committed)
+}
+
+func TestUserCacheExtraGroupsRoundTripAndStaleSchema(t *testing.T) {
+	truncateTables(t)
+	useUserCacheMiniRedis(t)
+
+	user := User{
+		Username:    "extra-groups-cache",
+		Password:    "password",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		ExtraGroups: "beta,claude",
+		AuthVersion: 1,
+	}
+	require.NoError(t, DB.Create(&user).Error)
+	require.NoError(t, populateUserCache(user))
+
+	cached, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "beta,claude", cached.ExtraGroups)
+	assert.Equal(t, []string{"beta", "claude"}, cached.GetExtraGroups())
+	assert.Equal(t, userCacheSchemaVersion, cached.CacheSchema)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cached.WriteContext(ctx)
+	gotCtx, ok := common.GetContextKeyType[[]string](ctx, constant.ContextKeyUserExtraGroups)
+	require.True(t, ok)
+	assert.Equal(t, []string{"beta", "claude"}, gotCtx)
+
+	// Older Redis hashes with CacheSchema=2 must be rejected and re-hydrated.
+	require.NoError(t, common.RDB.HSet(t.Context(), getUserCacheKey(user.Id), "CacheSchema", 2, "ExtraGroups", "").Err())
+	rehydrated, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "beta,claude", rehydrated.ExtraGroups)
+	assert.Equal(t, userCacheSchemaVersion, rehydrated.CacheSchema)
+
+	// Revoking extra_groups via EditWithTx bumps auth_version and fences stale writes.
+	stale := *rehydrated
+	edit := User{Id: user.Id, Username: user.Username, Group: "default", ExtraGroups: ""}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return edit.EditWithTx(tx, false, true)
+	}))
+	assert.EqualValues(t, 2, edit.AuthVersion)
+	err = writeUserCache(&stale, true)
+	assert.ErrorIs(t, err, ErrUserAuthCachePending)
+	require.NoError(t, PublishUserAuthCache(user.Id))
+	updatedCache, err := cacheGetUserBase(user.Id)
+	require.NoError(t, err)
+	assert.Empty(t, updatedCache.ExtraGroups)
 }

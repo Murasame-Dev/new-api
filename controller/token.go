@@ -79,14 +79,18 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 	return maskedTokens
 }
 
-func getTokenRequestUserGroup(c *gin.Context) (string, error) {
-	if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
-		return userGroup, nil
+func getTokenRequestUserGroups(c *gin.Context) (string, []string, error) {
+	if _, ok := common.GetContextKey(c, constant.ContextKeyUserGroup); ok {
+		return common.GetContextKeyString(c, constant.ContextKeyUserGroup), service.GetContextUserExtraGroups(c), nil
 	}
 	if userGroup := c.GetString("group"); userGroup != "" {
-		return userGroup, nil
+		return userGroup, nil, nil
 	}
-	return model.GetUserGroup(c.GetInt("id"), false)
+	userCache, err := model.GetUserCache(c.GetInt("id"))
+	if err != nil {
+		return "", nil, err
+	}
+	return userCache.Group, userCache.GetExtraGroups(), nil
 }
 
 func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) bool {
@@ -104,7 +108,7 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 		return false
 	}
 
-	userGroup, err := getTokenRequestUserGroup(c)
+	userGroup, extraGroups, err := getTokenRequestUserGroups(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return false
@@ -116,7 +120,7 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 			return false
 		}
 		seen[group] = struct{}{}
-		if !service.IsUserSelectableGroup(userGroup, group) {
+		if !service.IsUserSelectableGroup(userGroup, group, extraGroups...) {
 			common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": group})
 			return false
 		}
@@ -176,13 +180,13 @@ func GetToken(c *gin.Context) {
 }
 
 func GetTokenAutoGroups(c *gin.Context) {
-	userGroup, err := getTokenRequestUserGroup(c)
+	userGroup, extraGroups, err := getTokenRequestUserGroups(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"groups":    service.GetUserAutoGroup(userGroup),
+		"groups":    service.GetUserAutoGroup(userGroup, extraGroups...),
 		"max_count": setting.GetMaxTokenAutoGroups(),
 	})
 }

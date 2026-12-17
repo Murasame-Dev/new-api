@@ -232,3 +232,35 @@ func TestGetTokenAutoGroupsReturnsFullFilteredGlobalOrderAndLimit(t *testing.T) 
 	assert.Equal(t, []string{"vip", "default"}, data.Groups)
 	assert.Equal(t, 1, data.MaxCount)
 }
+
+func TestTokenAutoGroupsAllowsUserExtraGroups(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["private-claude","default"]`)
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":1,"private-claude":1}`))
+	user := setupTokenAutoGroupsControllerTest(t)
+
+	ctx, recorder := newTokenAutoGroupsAuthenticatedContext(t, http.MethodGet, "/api/token/auto-groups", nil, user.Id)
+	common.SetContextKey(ctx, constant.ContextKeyUserExtraGroups, []string{"private-claude"})
+	GetTokenAutoGroups(ctx)
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var data struct {
+		Groups []string `json:"groups"`
+	}
+	require.NoError(t, common.Unmarshal(response.Data, &data))
+	assert.Equal(t, []string{"private-claude", "default"}, data.Groups)
+
+	allowedReq := baseAutoTokenRequest("allow-private")
+	allowedReq["auto_groups"] = []string{"private-claude"}
+	ctx, recorder = newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", allowedReq, user.Id)
+	common.SetContextKey(ctx, constant.ContextKeyUserExtraGroups, []string{"private-claude"})
+	AddToken(ctx)
+	require.True(t, decodeAPIResponse(t, recorder).Success)
+
+	deniedReq := baseAutoTokenRequest("deny-vip")
+	deniedReq["auto_groups"] = []string{"vip"}
+	ctx, recorder = newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", deniedReq, user.Id)
+	common.SetContextKey(ctx, constant.ContextKeyUserExtraGroups, []string{"private-claude"})
+	AddToken(ctx)
+	assert.False(t, decodeAPIResponse(t, recorder).Success)
+}

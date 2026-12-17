@@ -27,7 +27,7 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User } from '../types'
+import type { User, UserFormData } from '../types'
 
 // ============================================================================
 // Form Schema
@@ -40,6 +40,7 @@ export const userFormSchema = z.object({
   role: z.number().optional(),
   quota_dollars: z.number().min(0).optional(),
   group: z.string().optional(),
+  extra_groups: z.array(z.string()).optional(),
   remark: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
@@ -59,6 +60,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   role: 1, // Default to common user
   quota_dollars: 0,
   group: DEFAULT_GROUP,
+  extra_groups: [],
   remark: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
   admin_permissions: {},
@@ -67,6 +69,24 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
 // ============================================================================
 // Form Data Transformation
 // ============================================================================
+
+export function normalizeExtraGroups(
+  groups: string[] | undefined,
+  primaryGroup?: string
+): string[] {
+  const primary = primaryGroup?.trim() ?? ''
+  const seen = new Set<string>()
+  const normalized: string[] = []
+  for (const raw of groups ?? []) {
+    const group = raw.trim()
+    if (!group || group === 'auto' || group === primary || seen.has(group)) {
+      continue
+    }
+    seen.add(group)
+    normalized.push(group)
+  }
+  return normalized.sort()
+}
 
 /**
  * Transform form data to API payload
@@ -100,6 +120,7 @@ export function transformFormDataToPayload(
   } else {
     // For update: quota is adjusted atomically via /api/user/manage, not sent here
     payload.group = data.group
+    payload.extra_groups = normalizeExtraGroups(data.extra_groups, data.group)
     payload.remark = data.remark || undefined
     payload.id = userId
   }
@@ -120,6 +141,10 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     role: user.role,
     quota_dollars: quotaUnitsToDollars(user.quota),
     group: user.group || DEFAULT_GROUP,
+    extra_groups: normalizeExtraGroups(
+      user.extra_groups,
+      user.group || DEFAULT_GROUP
+    ),
     remark: user.remark || '',
     admin_permissions: user.admin_permissions ?? {},
   }

@@ -21,7 +21,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ActivityTimeCell } from '@/components/activity-time-cell'
-import { BadgeCell } from '@/components/data-table'
+import { BadgeCell, BadgeListCell } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
 import { LongText } from '@/components/long-text'
 import { StatusBadge } from '@/components/status-badge'
@@ -214,6 +214,32 @@ export function useUsersColumns(): ColumnDef<User>[] {
         },
         size: 140,
         meta: { mobileOrder: 30 },
+      },
+      {
+        accessorKey: 'extra_groups',
+        header: t('Other groups'),
+        cell: ({ row }) => {
+          const primaryGroup = row.original.group
+          const extraGroups = (row.original.extra_groups ?? []).filter(
+            (g) => g.trim() !== '' && g !== primaryGroup
+          )
+          return (
+            <BadgeListCell
+              max={2}
+              items={extraGroups.map((g) => (
+                <GroupBadge
+                  key={g}
+                  group={g}
+                  size='sm'
+                  className='font-normal'
+                />
+              ))}
+            />
+          )
+        },
+        enableSorting: false,
+        size: 180,
+        meta: { mobileOrder: 35 },
       },
       {
         accessorKey: 'role',

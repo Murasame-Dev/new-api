@@ -28,6 +28,7 @@ export {
   userFormSchema,
   type UserFormValues,
   USER_FORM_DEFAULT_VALUES,
+  normalizeExtraGroups,
   transformFormDataToPayload,
   transformUserToFormDefaults,
 } from './user-form'
