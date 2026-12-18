@@ -68,6 +68,24 @@ describe('user model usage query building', () => {
     expect(search.get('username')).toBe('alice')
   })
 
+  test('includes user_id when a positive userId is provided', () => {
+    const search = buildUserModelUsageSearch({
+      start: 1,
+      end: 2,
+      userId: 42,
+    })
+
+    expect(search.get('user_id')).toBe('42')
+
+    const omitted = buildUserModelUsageSearch({
+      start: 1,
+      end: 2,
+      userId: 0,
+    })
+
+    expect(omitted.has('user_id')).toBe(false)
+  })
+
   test('narrows option search by kind and query without cross-dimension filters', () => {
     const search = buildUserModelUsageOptionsSearch({
       start: 10,

@@ -22,6 +22,7 @@ import { dateToUnixTimestamp, getRollingDateRange } from '@/lib/time'
 export interface UserModelUsageQuery {
   start: number
   end: number
+  userId?: number
   username?: string
   models?: string[]
   groups?: string[]
@@ -67,6 +68,10 @@ export function buildUserModelUsageSearch(
   const search = new URLSearchParams()
   search.set('start_timestamp', String(params.start))
   search.set('end_timestamp', String(params.end))
+
+  if (params.userId != null && params.userId > 0) {
+    search.set('user_id', String(params.userId))
+  }
 
   const username = params.username?.trim()
   if (username) search.set('username', username)

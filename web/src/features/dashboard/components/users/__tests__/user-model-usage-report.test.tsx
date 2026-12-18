@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -29,6 +36,8 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 const REPORT_URL = '/api/data/user-models'
 const OPTIONS_URL = '/api/data/user-models/options'
+const USER_URL_PREFIX = '/api/user/'
+const LOG_URL_PREFIX = '/api/log?'
 
 interface ReportPayload {
   items: Record<string, unknown>[]
@@ -38,6 +47,9 @@ interface ReportPayload {
 
 let client: QueryClient
 let reportResponses: Array<ReportPayload | Error>
+let userDetailResponder: ((url: string) => Promise<unknown>) | undefined
+let userBreakdownResponder: ((url: string) => Promise<unknown>) | undefined
+let userLogsResponder: ((url: string) => Promise<unknown>) | undefined
 
 function requestedUrls(): string[] {
   return vi
@@ -46,8 +58,15 @@ function requestedUrls(): string[] {
     .filter((url) => url.startsWith(REPORT_URL))
 }
 
+function allRequestedUrls(): string[] {
+  return vi.mocked(api.get).mock.calls.map((call) => String(call[0]))
+}
+
 beforeEach(() => {
   reportResponses = []
+  userDetailResponder = undefined
+  userBreakdownResponder = undefined
+  userLogsResponder = undefined
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
@@ -55,13 +74,25 @@ beforeEach(() => {
     if (url.startsWith(`${OPTIONS_URL}?`)) {
       return { data: { success: true, data: [] } }
     }
-    if (!url.startsWith(`${REPORT_URL}?`)) {
-      throw new Error(`Unexpected report request: ${url}`)
+    if (url.startsWith(USER_URL_PREFIX)) {
+      if (userDetailResponder) return userDetailResponder(url)
+      return { data: { success: false, message: 'not mocked' } }
     }
-    const next = reportResponses.shift()
-    if (!next) throw new Error('No report response queued')
-    if (next instanceof Error) throw next
-    return { data: { success: true, data: next } }
+    if (url.startsWith(LOG_URL_PREFIX)) {
+      if (userLogsResponder) return userLogsResponder(url)
+      return { data: { success: true, data: { items: [], total: 0 } } }
+    }
+    if (url.startsWith(`${REPORT_URL}?`)) {
+      const search = new URLSearchParams(url.slice(`${REPORT_URL}?`.length))
+      if (search.has('user_id') && userBreakdownResponder) {
+        return userBreakdownResponder(url)
+      }
+      const next = reportResponses.shift()
+      if (!next) throw new Error('No report response queued')
+      if (next instanceof Error) throw next
+      return { data: { success: true, data: next } }
+    }
+    throw new Error(`Unexpected report request: ${url}`)
   })
 })
 
@@ -71,12 +102,27 @@ afterEach(() => {
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
 })
 
-function renderReport(enabled = true) {
+function renderReport(
+  enabled = true,
+  callbacks?: {
+    onOpenUsageLogs?: (params: {
+      username: string
+      model?: string
+      start: number
+      end: number
+    }) => void
+    onOpenUserManage?: (username: string) => void
+  }
+) {
   function Fixture() {
     const [footer, setFooter] = useState<HTMLDivElement | null>(null)
     return (
       <PageFooterProvider container={footer}>
-        <UserModelUsageReport enabled={enabled} />
+        <UserModelUsageReport
+          enabled={enabled}
+          onOpenUsageLogs={callbacks?.onOpenUsageLogs}
+          onOpenUserManage={callbacks?.onOpenUserManage}
+        />
         <div ref={setFooter} />
       </PageFooterProvider>
     )
@@ -246,5 +292,357 @@ describe('user model usage report', () => {
       expect(last).toContain('username=bob')
       expect(last).toContain('p=1')
     })
+  })
+
+  it('renders Usage-Logs-aligned cells including #ID, merged cache deltas, share %, and Details trigger', async () => {
+    reportResponses.push({
+      items: [
+        {
+          user_id: 7,
+          username: 'alice',
+          model_name: 'gpt-4o',
+          token_used: 1200,
+          cache_read_tokens: 300,
+          cache_creation_tokens: 40,
+          quota: 500000,
+        },
+        {
+          user_id: 8,
+          username: 'bob',
+          model_name: 'claude-sonnet-4-5',
+          token_used: 500,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          quota: 250000,
+        },
+      ],
+      total: 2,
+      summary: {
+        token_used: 1700,
+        cache_read_tokens: 300,
+        cache_creation_tokens: 40,
+        quota: 750000,
+      },
+    })
+
+    renderReport()
+
+    expect(await screen.findByText('#7')).toBeVisible()
+    const table = screen.getByRole('table')
+    expect(within(table).getByText('#8')).toBeVisible()
+    expect(within(table).getByText('↓300')).toBeVisible()
+    expect(within(table).getByText('↑40')).toBeVisible()
+    expect(within(table).getByText('—')).toBeVisible()
+    expect(within(table).getByText('$1')).toBeVisible()
+    expect(within(table).getByText('$0.5')).toBeVisible()
+    expect(within(table).getByText('(66.7%)')).toBeVisible()
+    expect(
+      within(table).getAllByRole('button', { name: 'Details' })
+    ).toHaveLength(2)
+  })
+
+  it('opens UserUsageDetailDialog with parallel fetches, extra groups, model breakdown, and recent logs', async () => {
+    reportResponses.push({
+      items: [
+        {
+          user_id: 7,
+          username: 'alice',
+          model_name: 'gpt-4o',
+          token_used: 1200,
+          cache_read_tokens: 300,
+          cache_creation_tokens: 40,
+          quota: 500000,
+        },
+      ],
+      total: 1,
+      summary: {
+        token_used: 1200,
+        cache_read_tokens: 300,
+        cache_creation_tokens: 40,
+        quota: 500000,
+      },
+    })
+
+    userDetailResponder = async (url) => {
+      expect(url).toBe('/api/user/7')
+      return {
+        data: {
+          success: true,
+          data: {
+            id: 7,
+            username: 'alice',
+            display_name: 'Alice Chen',
+            role: 1,
+            status: 1,
+            group: 'vip',
+            extra_groups: ['claude-private', 'openai-vip'],
+            quota: 2500000,
+            used_quota: 1000000,
+            request_count: 42,
+            email: 'alice@example.com',
+          },
+        },
+      }
+    }
+
+    userBreakdownResponder = async () => ({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              user_id: 7,
+              username: 'alice',
+              model_name: 'gpt-4o',
+              token_used: 1200,
+              cache_read_tokens: 300,
+              cache_creation_tokens: 40,
+              quota: 500000,
+            },
+            {
+              user_id: 7,
+              username: 'alice',
+              model_name: 'o3',
+              token_used: 400,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              quota: 250000,
+            },
+          ],
+          total: 2,
+          summary: {
+            token_used: 1600,
+            cache_read_tokens: 300,
+            cache_creation_tokens: 40,
+            quota: 750000,
+          },
+        },
+      },
+    })
+
+    userLogsResponder = async () => ({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: 901,
+              user_id: 7,
+              created_at: 1735689600,
+              type: 2,
+              content: 'ok',
+              username: 'alice',
+              token_name: 'alice-auto',
+              model_name: 'gpt-4o',
+              quota: 2500,
+              prompt_tokens: 18,
+              completion_tokens: 24,
+              use_time: 1.2,
+              is_stream: true,
+              channel: 3,
+              token_id: 1,
+              group: 'vip',
+              ip: '',
+              other: '',
+              request_id: '',
+              upstream_request_id: '',
+            },
+          ],
+          total: 1,
+        },
+      },
+    })
+
+    renderReport()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'View details for alice' })
+    )
+
+    expect(await screen.findByText('Alice Chen')).toBeVisible()
+    expect(screen.getByText('claude-private')).toBeVisible()
+    expect(screen.getByText('openai-vip')).toBeVisible()
+    expect(screen.getByText('Selected')).toBeVisible()
+    expect(screen.getByText('alice-auto')).toBeVisible()
+    expect(screen.getByText('42')).toBeVisible()
+
+    const urls = allRequestedUrls()
+    expect(urls).toContain('/api/user/7')
+    expect(
+      urls.some(
+        (u) => u.includes('/api/data/user-models?') && u.includes('user_id=7')
+      )
+    ).toBe(true)
+    expect(
+      urls.some(
+        (u) => u.startsWith('/api/log?') && u.includes('username=alice')
+      )
+    ).toBe(true)
+  })
+
+  it('shows unavailable account notice when GET /api/user/:id fails while keeping breakdown and logs', async () => {
+    reportResponses.push({
+      items: [
+        {
+          user_id: 7,
+          username: 'ghost',
+          model_name: 'gpt-4o',
+          token_used: 800,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          quota: 100000,
+        },
+      ],
+      total: 1,
+      summary: { token_used: 800, quota: 100000 },
+    })
+
+    userDetailResponder = async () => {
+      throw new Error('user not found')
+    }
+    userBreakdownResponder = async () => ({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              user_id: 7,
+              username: 'ghost',
+              model_name: 'gpt-4o',
+              token_used: 800,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              quota: 100000,
+            },
+          ],
+          total: 1,
+          summary: { token_used: 800, quota: 100000 },
+        },
+      },
+    })
+    userLogsResponder = async () => ({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+
+    renderReport()
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Details' })
+    )
+
+    expect(
+      await screen.findByText(
+        'Account details are unavailable (the user may have been deleted).'
+      )
+    ).toBeVisible()
+    expect(screen.getByText('Selected')).toBeVisible()
+  })
+
+  it('supports Filter by this user, View Usage Logs, and Manage User actions from the detail dialog', async () => {
+    const onOpenUsageLogs = vi.fn()
+    const onOpenUserManage = vi.fn()
+
+    reportResponses.push({
+      items: [
+        {
+          user_id: 7,
+          username: 'alice',
+          model_name: 'gpt-4o',
+          token_used: 1200,
+          quota: 500000,
+        },
+      ],
+      total: 1,
+      summary: { token_used: 1200, quota: 500000 },
+    })
+    reportResponses.push({
+      items: [
+        {
+          user_id: 7,
+          username: 'alice',
+          model_name: 'gpt-4o',
+          token_used: 1200,
+          quota: 500000,
+        },
+      ],
+      total: 1,
+      summary: { token_used: 1200, quota: 500000 },
+    })
+
+    userDetailResponder = async () => ({
+      data: {
+        success: true,
+        data: {
+          id: 7,
+          username: 'alice',
+          display_name: 'alice',
+          role: 1,
+          status: 1,
+          group: 'default',
+          quota: 1000,
+          used_quota: 500,
+          request_count: 5,
+        },
+      },
+    })
+    userBreakdownResponder = async () => ({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              user_id: 7,
+              username: 'alice',
+              model_name: 'gpt-4o',
+              token_used: 1200,
+              quota: 500000,
+            },
+          ],
+          total: 1,
+          summary: { token_used: 1200, quota: 500000 },
+        },
+      },
+    })
+    userLogsResponder = async () => ({
+      data: { success: true, data: { items: [], total: 0 } },
+    })
+
+    renderReport(true, { onOpenUsageLogs, onOpenUserManage })
+
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Details' })
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Filter by this user' })
+    )
+
+    await waitFor(() => {
+      const last = requestedUrls().at(-1) ?? ''
+      expect(last).toContain('username=alice')
+      expect(last).toContain('p=1')
+    })
+    expect(screen.getByLabelText('Username')).toHaveValue('alice')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Details' }))
+    const viewLogsButtons = await screen.findAllByRole('button', {
+      name: 'View Usage Logs',
+    })
+    const footerViewLogsButton = viewLogsButtons.at(-1)
+    if (!footerViewLogsButton) {
+      throw new Error('Expected footer View Usage Logs button')
+    }
+    await userEvent.click(footerViewLogsButton)
+    expect(onOpenUsageLogs).toHaveBeenCalledTimes(1)
+    expect(onOpenUsageLogs.mock.calls[0]?.[0]).toEqual({
+      username: 'alice',
+      start: expect.any(Number),
+      end: expect.any(Number),
+    })
+
+    await userEvent.click(screen.getByRole('button', { name: 'Details' }))
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Manage User' })
+    )
+    expect(onOpenUserManage).toHaveBeenCalledWith('alice')
   })
 })

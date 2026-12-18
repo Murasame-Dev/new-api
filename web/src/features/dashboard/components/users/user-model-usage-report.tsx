@@ -24,6 +24,16 @@ import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
+import { StatusBadge } from '@/components/status-badge'
+import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { getUserModelUsage } from '@/features/dashboard/api'
 import {
   buildDefaultUserModelUsageFilters,
@@ -35,9 +45,11 @@ import type {
   UserModelUsageItem,
   UserModelUsageSummary,
 } from '@/features/dashboard/types'
+import { ModelBadge } from '@/features/usage-logs/components/model-badge'
 import { toIntlLocale } from '@/i18n/languages'
+import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatQuotaWithCurrency } from '@/lib/currency'
-import { formatNumber } from '@/lib/format'
+import { formatCompactNumber, formatNumber } from '@/lib/format'
 import {
   isServerErrorCancelled,
   requireServerSuccess,
@@ -45,24 +57,94 @@ import {
 
 import { UserModelUsageFilterBar } from './user-model-usage-filters'
 import { UserModelUsageSummaryBar } from './user-model-usage-summary'
+import {
+  UserUsageDetailDialog,
+  type UserUsageDetailTarget,
+} from './user-usage-detail-dialog'
 
 const DEFAULT_PAGE_SIZE = 20
 
 interface UserModelUsageReportProps {
   /** Admin gate; the parent also refuses to render for non-admins. */
   enabled: boolean
+  onOpenUsageLogs?: (params: {
+    username: string
+    model?: string
+    start: number
+    end: number
+  }) => void
+  onOpenUserManage?: (username: string) => void
 }
 
-function useUserModelUsageColumns(): ColumnDef<UserModelUsageItem>[] {
+function getUserModelUsageColumnClassName(columnId: string): string {
+  return columnId === 'actions' ? 'py-2 text-right' : 'py-2'
+}
+
+function UsageCacheCell(props: {
+  readTokens: number
+  writeTokens: number
+  locale: string
+}) {
+  const { t } = useTranslation()
+  if (props.readTokens <= 0 && props.writeTokens <= 0) {
+    return <span className='text-muted-foreground'>—</span>
+  }
+
+  return (
+    <TooltipProvider delay={150}>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <div
+              className='inline-flex cursor-default flex-wrap items-center gap-1'
+              tabIndex={0}
+            />
+          }
+        >
+          {props.readTokens > 0 && (
+            <Badge
+              variant='outline'
+              className='border-info/30 bg-info/10 text-info h-5 px-1.5 text-[11px] font-medium tabular-nums shadow-none'
+            >
+              ↓{formatCompactNumber(props.readTokens, props.locale)}
+            </Badge>
+          )}
+          {props.writeTokens > 0 && (
+            <Badge
+              variant='outline'
+              className='border-warning/30 bg-warning/10 text-warning h-5 px-1.5 text-[11px] font-medium tabular-nums shadow-none'
+            >
+              ↑{formatCompactNumber(props.writeTokens, props.locale)}
+            </Badge>
+          )}
+        </TooltipTrigger>
+        <TooltipContent className='space-y-0.5 text-xs tabular-nums'>
+          <div>
+            {t('Cache Read')}: {formatNumber(props.readTokens, props.locale)}
+          </div>
+          <div>
+            {t('Cache Write')}: {formatNumber(props.writeTokens, props.locale)}
+          </div>
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  )
+}
+
+function useUserModelUsageColumns(params: {
+  onOpenDetail: (target: UserUsageDetailTarget) => void
+  summaryQuota: number
+}): ColumnDef<UserModelUsageItem>[] {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const { onOpenDetail, summaryQuota } = params
 
   return useMemo(() => {
     const formatFees = (quota: number) =>
       formatQuotaWithCurrency(quota, {
-        digitsLarge: 2,
-        digitsSmall: 4,
-        abbreviate: true,
+        digitsLarge: 4,
+        digitsSmall: 6,
+        abbreviate: false,
         locale,
       })
 
@@ -70,24 +152,54 @@ function useUserModelUsageColumns(): ColumnDef<UserModelUsageItem>[] {
       {
         id: 'user',
         header: t('User'),
+        size: 200,
         enableSorting: false,
         cell: ({ row }) => {
-          const username = row.original.username || t('Unknown')
-          const userId = row.original.user_id
+          const rawUsername = row.original.username?.trim() ?? ''
+          const displayName = rawUsername || t('Unknown')
+          const userId = row.original.user_id ?? 0
+          const avatarKey = userId > 0 ? userId : displayName
+          const avatarStyle = getUserAvatarStyle(avatarKey)
+          const avatarFallback = getUserAvatarFallback(displayName)
+
           return (
-            <div className='flex min-w-0 flex-col gap-0.5'>
-              <span className='min-w-0 truncate text-sm font-medium'>
-                {username}
+            <button
+              type='button'
+              aria-label={t('View details for {{username}}', {
+                username: displayName,
+              })}
+              onClick={() =>
+                onOpenDetail({
+                  userId,
+                  username: rawUsername,
+                  focusedModel: row.original.model_name,
+                })
+              }
+              className='group flex max-w-full min-w-0 items-center gap-2 text-left'
+            >
+              <Avatar className='size-6 shrink-0'>
+                <AvatarFallback
+                  style={{
+                    backgroundColor: avatarStyle.backgroundColor,
+                    color: avatarStyle.color,
+                  }}
+                  className='text-[11px] font-medium'
+                >
+                  {avatarFallback}
+                </AvatarFallback>
+              </Avatar>
+              <span className='min-w-0 truncate font-medium group-hover:underline'>
+                {displayName}
               </span>
-              {userId != null && (
+              {row.original.user_id != null && (
                 <span
                   data-table-text='secondary'
-                  className='text-muted-foreground font-mono text-xs'
+                  className='text-muted-foreground shrink-0 font-mono text-xs tabular-nums'
                 >
-                  {t('ID')} {userId}
+                  #{row.original.user_id}
                 </span>
               )}
-            </div>
+            </button>
           )
         },
         meta: { mobileTitle: true },
@@ -95,60 +207,95 @@ function useUserModelUsageColumns(): ColumnDef<UserModelUsageItem>[] {
       {
         id: 'model_name',
         header: t('Model'),
+        size: 230,
         enableSorting: false,
         cell: ({ row }) => (
-          <span className='block max-w-[16rem] truncate font-mono text-sm'>
-            {row.original.model_name || t('Unknown')}
-          </span>
+          <ModelBadge modelName={row.original.model_name || t('Unknown')} />
         ),
         meta: { mobileOrder: 10 },
       },
       {
         id: 'token_used',
         header: t('Total Tokens'),
+        size: 140,
         enableSorting: false,
         cell: ({ row }) => (
-          <span className='font-mono text-sm tabular-nums'>
+          <span className='font-medium tabular-nums'>
             {formatNumber(row.original.token_used ?? 0, locale)}
           </span>
         ),
         meta: { mobileOrder: 20 },
       },
       {
-        id: 'cache_read_tokens',
-        header: t('Cache Read'),
+        id: 'cache_tokens',
+        header: t('Cache'),
+        size: 165,
         enableSorting: false,
         cell: ({ row }) => (
-          <span className='text-muted-foreground font-mono text-sm tabular-nums'>
-            {formatNumber(row.original.cache_read_tokens ?? 0, locale)}
-          </span>
+          <UsageCacheCell
+            readTokens={row.original.cache_read_tokens ?? 0}
+            writeTokens={row.original.cache_creation_tokens ?? 0}
+            locale={locale}
+          />
         ),
         meta: { mobileOrder: 30 },
       },
       {
-        id: 'cache_creation_tokens',
-        header: t('Cache Write'),
+        id: 'quota',
+        header: t('Historical recorded fees'),
+        size: 185,
         enableSorting: false,
-        cell: ({ row }) => (
-          <span className='text-muted-foreground font-mono text-sm tabular-nums'>
-            {formatNumber(row.original.cache_creation_tokens ?? 0, locale)}
-          </span>
-        ),
+        cell: ({ row }) => {
+          const quota = row.original.quota ?? 0
+          const hasShare = summaryQuota > 0 && quota > 0
+          const sharePct = hasShare
+            ? Math.min(100, (quota / summaryQuota) * 100)
+            : 0
+
+          return (
+            <div className='flex items-center gap-1.5 tabular-nums'>
+              <StatusBadge
+                copyable={false}
+                size='sm'
+                className='border-border/70 bg-muted/40 text-foreground rounded-md border px-2 py-0.5 font-mono font-medium tabular-nums'
+                label={formatFees(quota)}
+              />
+              {hasShare && (
+                <span className='text-muted-foreground text-xs'>
+                  ({sharePct.toFixed(1)}%)
+                </span>
+              )}
+            </div>
+          )
+        },
         meta: { mobileOrder: 40 },
       },
       {
-        id: 'quota',
-        header: t('Historical recorded fees'),
+        id: 'actions',
+        header: () => <span className='sr-only'>{t('Details')}</span>,
+        size: 90,
         enableSorting: false,
         cell: ({ row }) => (
-          <span className='font-mono text-sm font-semibold tabular-nums'>
-            {formatFees(row.original.quota ?? 0)}
-          </span>
+          <Button
+            type='button'
+            variant='ghost'
+            size='sm'
+            className='h-7 px-2 text-xs'
+            onClick={() =>
+              onOpenDetail({
+                userId: row.original.user_id ?? 0,
+                username: row.original.username?.trim() ?? '',
+                focusedModel: row.original.model_name,
+              })
+            }
+          >
+            {t('Details')}
+          </Button>
         ),
         meta: { mobileOrder: 50 },
       },
     ]
-  }, [locale, t])
+  }, [locale, onOpenDetail, summaryQuota, t])
 }
 
 function UserModelUsageNotes() {
@@ -202,11 +349,12 @@ interface UserModelUsageResult {
 
 export function UserModelUsageReport(props: UserModelUsageReportProps) {
   const { t } = useTranslation()
-  const columns = useUserModelUsageColumns()
   const [applied, setApplied] = useState<UserModelUsageFilters>(() =>
     buildDefaultUserModelUsageFilters()
   )
   const [draft, setDraft] = useState<UserModelUsageFilters>(() => applied)
+  const [detailTarget, setDetailTarget] =
+    useState<UserUsageDetailTarget | null>(null)
   // Page state stays local: the report is a sub-view, so its table position is
   // not worth a URL schema of its own.
   const [pagination, setPagination] = useState<PaginationState>({
@@ -262,6 +410,15 @@ export function UserModelUsageReport(props: UserModelUsageReportProps) {
   const queryFailed =
     usageQuery.isError && !isServerErrorCancelled(usageQuery.error)
 
+  const handleOpenDetail = useCallback((target: UserUsageDetailTarget) => {
+    setDetailTarget(target)
+  }, [])
+
+  const columns = useUserModelUsageColumns({
+    onOpenDetail: handleOpenDetail,
+    summaryQuota: summary?.quota ?? 0,
+  })
+
   const { table } = useDataTable({
     data: items,
     columns,
@@ -303,6 +460,15 @@ export function UserModelUsageReport(props: UserModelUsageReportProps) {
     setApplied(next)
   }, [])
 
+  const handleFilterByUser = useCallback((username: string) => {
+    const trimmed = username.trim()
+    setDraft((previous) => ({ ...previous, username: trimmed }))
+    setPagination((previous) =>
+      previous.pageIndex === 0 ? previous : { ...previous, pageIndex: 0 }
+    )
+    setApplied((previous) => ({ ...previous, username: trimmed }))
+  }, [])
+
   if (!props.enabled) return null
 
   return (
@@ -339,10 +505,24 @@ export function UserModelUsageReport(props: UserModelUsageReportProps) {
             )}
             skeletonKeyPrefix='user-model-usage'
             applyHeaderSize
+            tableClassName='[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_th]:text-[13px]'
+            getColumnClassName={getUserModelUsageColumnClassName}
             afterTable={<UserModelUsageNotes />}
           />
         </>
       )}
+      <UserUsageDetailDialog
+        open={detailTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDetailTarget(null)
+        }}
+        target={detailTarget}
+        start={timeRange.start}
+        end={timeRange.end}
+        onFilterByUser={handleFilterByUser}
+        onOpenUsageLogs={props.onOpenUsageLogs}
+        onOpenUserManage={props.onOpenUserManage}
+      />
     </div>
   )
 }

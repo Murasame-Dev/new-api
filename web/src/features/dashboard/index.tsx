@@ -289,6 +289,37 @@ export function Dashboard() {
     },
     [navigate]
   )
+  const handleOpenUsageLogs = useCallback(
+    (params: {
+      username: string
+      model?: string
+      start: number
+      end: number
+    }) => {
+      void navigate({
+        to: '/usage-logs/$section',
+        params: { section: 'common' },
+        search: {
+          username: params.username,
+          ...(params.model ? { model: params.model } : {}),
+          startTime: params.start * 1000,
+          endTime: params.end * 1000,
+        },
+      })
+    },
+    [navigate]
+  )
+  const handleOpenUserManage = useCallback(
+    (username: string) => {
+      void navigate({
+        to: '/users',
+        search: {
+          filter: username,
+        },
+      })
+    },
+    [navigate]
+  )
   const showSectionTabs =
     activeSection !== 'overview' && visibleSections.length > 1
   const userViewTabs = showUserUsage ? (
@@ -445,7 +476,11 @@ export function Dashboard() {
           {showUserUsage && userView === 'usage' && (
             <FadeIn>
               <Suspense fallback={<ModelChartsFallback />}>
-                <LazyUserModelUsageReport enabled={isAdmin} />
+                <LazyUserModelUsageReport
+                  enabled={isAdmin}
+                  onOpenUsageLogs={handleOpenUsageLogs}
+                  onOpenUserManage={handleOpenUserManage}
+                />
               </Suspense>
             </FadeIn>
           )}
