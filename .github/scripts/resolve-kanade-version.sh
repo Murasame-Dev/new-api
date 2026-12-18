@@ -26,20 +26,33 @@ if [[ -n "${expected_sha}" && "${head_sha}" != "${expected_sha}" ]]; then
   exit 1
 fi
 
-if ! describe="$(git describe --tags --match 'v[0-9]*' --abbrev=12 2>/dev/null)"; then
-  echo "::error::No reachable New API release tag (v[0-9]*) at ${head_sha}; fetch full history and tags (fetch-depth: 0)" >&2
-  exit 1
+explicit_version=""
+if [[ -f VERSION ]]; then
+  explicit_version="$(tr -d '\r' < VERSION | head -n 1 | xargs || true)"
 fi
 
-# Git ref syntax allows characters that are unsafe in shell expansion, file
-# names, and Docker tags (quotes, semicolons, dollar signs, ...), so only
-# accept the characters New API release tags actually use.
-if [[ ! "${describe}" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]; then
-  echo "::error::Resolved version base '${describe}' is not a supported v-prefixed release tag" >&2
-  exit 1
-fi
+if [[ -n "${explicit_version}" ]]; then
+  if [[ ! "${explicit_version}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+    echo "::error::Explicit VERSION '${explicit_version}' contains unsupported characters" >&2
+    exit 1
+  fi
+  version="${explicit_version}"
+else
+  if ! describe="$(git describe --tags --match 'v[0-9]*' --abbrev=12 2>/dev/null)"; then
+    echo "::error::No reachable New API release tag (v[0-9]*) at ${head_sha}; fetch full history and tags (fetch-depth: 0)" >&2
+    exit 1
+  fi
 
-version="Kanade-${describe}"
+  # Git ref syntax allows characters that are unsafe in shell expansion, file
+  # names, and Docker tags (quotes, semicolons, dollar signs, ...), so only
+  # accept the characters New API release tags actually use.
+  if [[ ! "${describe}" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]]; then
+    echo "::error::Resolved version base '${describe}' is not a supported v-prefixed release tag" >&2
+    exit 1
+  fi
+
+  version="Kanade-${describe}"
+fi
 oci_tag="${version//+/-}"
 
 # Docker tags are limited to 128 characters.
